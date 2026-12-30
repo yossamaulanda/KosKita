@@ -1,0 +1,233 @@
+rules_version = '2';
+
+// =====================================================================
+// KosKita — Firestore Security Rules
+// Prinsip: menyembunyikan tombol di UI BUKAN keamanan. Semua aturan akses
+// ditegakkan di sini (server), sejalan dengan pemeriksaan di repository.
+// =====================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------
+    // Helper
+    // ---------------------------------------------------------------
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function userDoc() { return get(/databases/$(database)/documents/users/$(uid())); }
+    function role() { return userDoc().data.role; }
+    function isActiveUser() { return signedIn() && userDoc().data.isActive == true; }
+    function isAdmin() { return isActiveUser() && role() == 'ADMIN'; }
+    function isOwner() { return isActiveUser() && role() == 'OWNER'; }
+    function isStudent() { return isActiveUser() && role() == 'STUDENT'; }
+
+    function changedOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+    function unchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ---------------------------------------------------------------
+    // users/{userId}
+    // ---------------------------------------------------------------
+    match /users/{userId} {
+      // Pengguna membaca profilnya sendiri; admin membaca semua.
+      allow read: if signedIn() && (uid() == userId || isAdmin());
+
+      // Registrasi: hanya STUDENT/OWNER, tidak bisa mendaftar sebagai ADMIN.
+      allow create: if signedIn() && uid() == userId
+        && request.resource.data.role in ['STUDENT', 'OWNER']
+        && request.resource.data.isActive == true
+        && request.resource.data.email.lower() == request.auth.token.email.lower();
+
+      // Pengguna hanya boleh mengubah nama, telepon, updatedAt.
+      allow update: if (signedIn() && uid() == userId
+                        && changedOnly(['name', 'phone', 'updatedAt']))
+                    // Admin hanya boleh mengaktifkan/menonaktifkan akun non-admin.
+                    || (isAdmin() && uid() != userId
+                        && resource.data.role != 'ADMIN'
+                        && changedOnly(['isActive', 'updatedAt']));
+
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // owners/{ownerId} — data identitas: TIDAK PUBLIK
+    // ---------------------------------------------------------------
+    match /owners/{ownerId} {
+      allow read: if signedIn() && (uid() == ownerId || isAdmin());
+
+      // Pemilik membuat/mengirim ulang datanya; status selalu PENDING.
+      allow create: if signedIn() && uid() == ownerId
+        && request.resource.data.verificationStatus == 'PENDING';
+      allow update: if (isOwner() && uid() == ownerId
+                        && resource.data.verificationStatus != 'VERIFIED'
+                        && request.resource.data.verificationStatus == 'PENDING')
+                    // Hanya admin yang mengubah status verifikasi, dan bukan untuk dirinya sendiri.
+                    || (isAdmin() && uid() != ownerId
+                        && changedOnly(['verificationStatus', 'rejectionReason', 'updatedAt']));
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // id_documents/{ownerId} — foto KTP (data URL). PRIVAT: pemilik & admin saja.
+    // ---------------------------------------------------------------
+    match /id_documents/{ownerId} {
+      allow read: if signedIn() && (uid() == ownerId || isAdmin());
+      allow create, update: if isOwner() && uid() == ownerId
+        && request.resource.data.ownerId == uid()
+        && request.resource.data.image is string
+        && request.resource.data.image.size() < 900000;
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // kos/{kosId}
+    // ---------------------------------------------------------------
+    match /kos/{kosId} {
+      // Publik (pengguna login) hanya melihat kos aktif; pemilik melihat kos miliknya; admin semua.
+      allow read: if signedIn() && (resource.data.isActive == true
+                                    || resource.data.ownerId == uid()
+                                    || isAdmin());
+
+      // Pemilik membuat kos untuk dirinya sendiri; status awal PENDING dan aktif.
+      allow create: if isOwner()
+        && request.resource.data.ownerId == uid()
+        && request.resource.data.verificationStatus == 'PENDING'
+        && request.resource.data.isActive == true
+        && request.resource.data.rating == 0
+        && request.resource.data.reviewCount == 0
+        && request.resource.data.price is number && request.resource.data.price >= 100000
+        && request.resource.data.availableRooms <= request.resource.data.totalRooms;
+
+      allow update: if
+        // 1) Pemilik terkait: tidak bisa memindah kepemilikan, mengaktifkan iklan yang
+        //    dinonaktifkan admin, mengubah rating, atau memberi status VERIFIED sendiri.
+        (isOwner() && resource.data.ownerId == uid()
+          && request.resource.data.ownerId == resource.data.ownerId
+          && unchanged(['isActive', 'rating', 'reviewCount', 'ownerVerified', 'createdAt'])
+          && (request.resource.data.verificationStatus == resource.data.verificationStatus
+              || request.resource.data.verificationStatus == 'PENDING')
+          && request.resource.data.availableRooms <= request.resource.data.totalRooms)
+        // 2) Admin: status verifikasi, aktif/nonaktif, salinan status pemilik.
+        //    Admin tidak memverifikasi kos miliknya sendiri.
+        || (isAdmin() && resource.data.ownerId != uid()
+          && changedOnly(['verificationStatus', 'rejectionReason', 'isActive', 'ownerVerified', 'updatedAt']))
+        // 3) Mahasiswa yang menulis ulasan: hanya agregat rating (dalam transaksi bersama dokumen ulasan).
+        //    Catatan: untuk produksi sebaiknya dipindah ke Cloud Functions.
+        || (isStudent() && changedOnly(['rating', 'reviewCount'])
+          && request.resource.data.reviewCount == resource.data.reviewCount + 1
+          && existsAfter(/databases/$(database)/documents/reviews/$(kosId + '_' + uid())));
+
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // verification/{id}
+    // ---------------------------------------------------------------
+    match /verification/{id} {
+      allow read: if isAdmin() || (signedIn() && resource.data.ownerId == uid());
+      allow create: if isOwner()
+        && request.resource.data.ownerId == uid()
+        && request.resource.data.status == 'PENDING';
+      allow update: if isAdmin() && resource.data.ownerId != uid()
+        && changedOnly(['status', 'reason', 'reviewerId', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // survey_requests/{id}
+    // ---------------------------------------------------------------
+    match /survey_requests/{id} {
+      allow read: if signedIn() && (resource.data.studentId == uid()
+                                    || resource.data.ownerId == uid()
+                                    || isAdmin());
+
+      // Mahasiswa mengajukan survei untuk kos aktif; ownerId harus sesuai pemilik kos.
+      allow create: if isStudent()
+        && request.resource.data.studentId == uid()
+        && request.resource.data.status == 'PENDING'
+        && request.resource.data.becameTenant == false
+        && get(/databases/$(database)/documents/kos/$(request.resource.data.kosId)).data.isActive == true
+        && get(/databases/$(database)/documents/kos/$(request.resource.data.kosId)).data.ownerId
+             == request.resource.data.ownerId;
+
+      // Hanya pemilik kos terkait yang memproses survei, dengan transisi status yang sah.
+      allow update: if isOwner() && resource.data.ownerId == uid()
+        && changedOnly(['status', 'ownerNote', 'becameTenant', 'updatedAt'])
+        && (
+          (resource.data.status == 'PENDING' && request.resource.data.status in ['ACCEPTED', 'REJECTED'])
+          || (resource.data.status == 'ACCEPTED' && request.resource.data.status in ['COMPLETED', 'REJECTED'])
+        )
+        && (request.resource.data.becameTenant == false || request.resource.data.status == 'COMPLETED');
+
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // reports/{id}
+    // ---------------------------------------------------------------
+    match /reports/{id} {
+      allow read: if isAdmin() || (signedIn() && resource.data.reporterId == uid());
+      allow create: if isStudent()
+        && request.resource.data.reporterId == uid()
+        && request.resource.data.status == 'PENDING'
+        && request.resource.data.description is string
+        && request.resource.data.description.size() >= 20;
+      // Laporan tidak dapat diubah oleh pengguna lain — hanya admin yang menindaklanjuti.
+      allow update: if isAdmin() && changedOnly(['status', 'adminNote', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // reviews/{reviewId}  (reviewId = kosId + '_' + userId)
+    // ---------------------------------------------------------------
+    match /reviews/{reviewId} {
+      allow read: if signedIn();
+
+      // Hanya mahasiswa yang survei-nya SELESAI dan dikonfirmasi pemilik sebagai penghuni.
+      allow create: if isStudent()
+        && request.resource.data.userId == uid()
+        && reviewId == request.resource.data.kosId + '_' + uid()
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && request.resource.data.comment.size() >= 10
+        && request.resource.data.comment.size() <= 500
+        && get(/databases/$(database)/documents/survey_requests/$(request.resource.data.surveyId)).data.studentId == uid()
+        && get(/databases/$(database)/documents/survey_requests/$(request.resource.data.surveyId)).data.kosId == request.resource.data.kosId
+        && get(/databases/$(database)/documents/survey_requests/$(request.resource.data.surveyId)).data.status == 'COMPLETED'
+        && get(/databases/$(database)/documents/survey_requests/$(request.resource.data.surveyId)).data.becameTenant == true;
+
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // favorites/{favId}  (favId = userId + '_' + kosId)
+    // ---------------------------------------------------------------
+    match /favorites/{favId} {
+      // get/delete: ID dokumen diawali uid pemilik favorit (aman walau dokumen belum ada).
+      allow get, delete: if signedIn() && favId.matches('^' + uid() + '_.*');
+      // list: query harus memfilter userId == uid.
+      allow list: if signedIn() && resource.data.userId == uid();
+      allow create: if isStudent()
+        && request.resource.data.userId == uid()
+        && favId == uid() + '_' + request.resource.data.kosId;
+      allow update: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // notifications/{id}
+    // ---------------------------------------------------------------
+    match /notifications/{id} {
+      allow read: if signedIn() && resource.data.userId == uid();
+      // Dibuat sebagai efek samping aksi pengguna lain (mis. pemilik menerima survei).
+      allow create: if isActiveUser()
+        && request.resource.data.isRead == false
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 100;
+      // Penerima hanya boleh menandai sudah dibaca.
+      allow update: if signedIn() && resource.data.userId == uid() && changedOnly(['isRead']);
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,37 @@
+// TIDAK DIPAKAI: sejak Oktober 2024 Firebase Storage mewajibkan paket Blaze.
+// KosKita menyimpan foto (sudah dikecilkan) langsung di Firestore. Berkas ini hanya arsip.
+rules_version = '2';
+
+// KosKita — Firebase Storage Security Rules
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function signedIn() { return request.auth != null; }
+    function role() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.role;
+    }
+    function isAdmin() { return signedIn() && role() == 'ADMIN'; }
+    function isImage() {
+      return request.resource.contentType.matches('image/.*')
+        && request.resource.size < 5 * 1024 * 1024;
+    }
+
+    // Foto kos: dapat dilihat pengguna login, hanya pemilik terkait yang mengunggah.
+    match /kos_images/{ownerId}/{kosId}/{fileName} {
+      allow read: if signedIn();
+      allow write: if signedIn() && request.auth.uid == ownerId && isImage();
+    }
+
+    // Dokumen identitas pemilik: PRIVAT. Hanya pemilik (unggah) dan admin (baca).
+    match /id_documents/{ownerId}/{fileName} {
+      allow read: if signedIn() && (request.auth.uid == ownerId || isAdmin());
+      allow write: if signedIn() && request.auth.uid == ownerId && isImage();
+    }
+
+    // Bukti laporan: hanya pelapor dan admin.
+    match /report_evidence/{userId}/{fileName} {
+      allow read: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow write: if signedIn() && request.auth.uid == userId && isImage();
+    }
+  }
+}
